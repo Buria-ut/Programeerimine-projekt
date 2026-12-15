@@ -6,6 +6,7 @@ Autorid: Anna Katlerova, Liisa Alop
 import calendar
 import json
 import os
+import math
 from datetime import date, datetime, timedelta
 from tkinter import messagebox
 import customtkinter as ctk
@@ -29,10 +30,10 @@ FONT = "Arial"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TASKS_FILE = os.path.join(BASE_DIR, "ulesanded.txt")
 PROGRESS_FILE = os.path.join(BASE_DIR, "edasiminek.json")
-CHARACTER_FILE = os.path.join(BASE_DIR, "tegelane1.png")
+CHARACTER_FILE = os.path.join(BASE_DIR, "tegelane.png")
 
-DAILY_LIMIT = 2            # maksimaalselt tunde päevas ühe ülesande kohta (kasutaja saab muuta)
-MAX_DAY_HOURS = 8          # maksimaalselt tunde päevas kõigi ülesannete peale kokku
+DAILY_LIMIT = 2            # tunde päevas kõigi ülesannete peale kokku (kasutaja saab muuta)
+MAX_DAY_HOURS = 8          # suurim päevane limiit, miad kasutaja saab valida
 FOCUS_SECONDS = 25 * 60    # Pomodoro: töö
 BREAK_SECONDS = 5 * 60     # Pomodoro: paus
 
@@ -43,7 +44,7 @@ MODE_FOCUS, MODE_BREAK = "Fookus", "Paus"
 EST_MONTHS = ["Jaanuar", "Veebruar", "Märts", "Aprill", "Mai", "Juuni",
               "Juuli", "August", "September", "Oktoober", "November", "Detsember"]
 EST_WEEKDAYS = ["Esmaspäev", "Teisipäev", "Kolmapäev", "Neljapäev", "Reede", "Laupäev", "Pühapäev"]
-EST_WEEKDAYS_SHORT = ["Esm", "Tei", "Kol", "Nel", "Ree", "Lau", "Püh"]
+EST_WEEKDAYS_SHORT = ["E", "T", "K", "N", "R", "L", "P"]
 EST_WEEKDAYS_LETTER = "ETKNRLP"
 
 
@@ -59,7 +60,7 @@ def load_tasks():
         for item in data:
             item["tahtaeg"] = datetime.strptime(item["tahtaeg"], "%Y-%m-%d").date()
         return {item["kood"]: item for item in data}
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (FileNotFoundError, json.JSONDecodeError, ValueError, KeyError):
         return {}
 
 
@@ -70,24 +71,26 @@ def save_tasks():
         json.dump(data, file, ensure_ascii=False, indent=4)
 
 
-def load_progress():
+def load_player_data():
     """Loeb punktid ja päevase limiidi failist; kui faili pole, alustab nullist."""
     try:
         with open(PROGRESS_FILE, encoding="utf-8") as file:
-            return json.load(file)
+            data = json.load(file)
+        data.setdefault("punktid", 0)
+        return data
     except (FileNotFoundError, json.JSONDecodeError):
         return {"punktid": 0}
 
 
-def save_progress():
+def save_player_data():
     """Kirjutab punktid ja limiidi faili."""
     with open(PROGRESS_FILE, "w", encoding="utf-8") as file:
-        json.dump(progress, file, ensure_ascii=False, indent=4)
+        json.dump(player_data, file, ensure_ascii=False, indent=4)
 
 
 tasks = load_tasks()
-progress = load_progress()
-DAILY_LIMIT = progress.get("paevane_limiit", DAILY_LIMIT)   # varem salvestatud limiit
+player_data = load_player_data()
+DAILY_LIMIT = player_data.get("paevane_limiit", DAILY_LIMIT)   # varem salvestatud limiit
 
 
 # =====================================
@@ -95,7 +98,7 @@ DAILY_LIMIT = progress.get("paevane_limiit", DAILY_LIMIT)   # varem salvestatud 
 # =====================================
 
 def generate_schedule():
-    """Koostab ajakava tähtaja järjekorras.
+    """Koostab ajakava tähtaja järjekorras ületamata päevast limiiti.
 
     Tagastab (ajakava, hoiatused): ajakava on sõnastik kuupäev -> tööde loend,
     hoiatused on sõnastik ülesande kood -> tekst ülesannetele, mis tähtajaks
@@ -103,7 +106,6 @@ def generate_schedule():
     """
     schedule, warnings = {}, {}
     daily_load = {}       # kuupäev -> tunnid sel päeval kõigi ülesannete peale kokku
-    task_day_load = {}    # (kuupäev, kood) -> tunnid sel päeval selle ülesande jaoks
     today = date.today()
 
     for task in sorted(tasks.values(), key=lambda t: t["tahtaeg"]):
@@ -113,17 +115,15 @@ def generate_schedule():
         if task["tahtaeg"] < today:   # tähtaeg on möödas, seda ei planeerita
             warnings[code] = f"{name} — tähtaeg möödas ({task['tahtaeg'].strftime('%d.%m')})."
             continue
-
-        remaining, day = task["maht"], today
+        # planeerime tegemata osa ümardatuna ülespoole täistundideks
+        remaining = math.ceil(task["maht"] - hours_spent(task, task.get("progress", 0)))
+        day = today
         while day < task["tahtaeg"] and remaining > 0:
-            available = min(remaining,
-                            MAX_DAY_HOURS - daily_load.get(day, 0),
-                            DAILY_LIMIT - task_day_load.get((day, code), 0))
+            available = min(remaining, DAILY_LIMIT - daily_load.get(day, 0))
             if available > 0:
                 schedule.setdefault(day, []).append(
                     {"subject": task["aine"], "description": task["kirjeldus"], "hours": available})
                 daily_load[day] = daily_load.get(day, 0) + available
-                task_day_load[(day, code)] = task_day_load.get((day, code), 0) + available
                 remaining -= available
             day += timedelta(days=1)
 
@@ -134,7 +134,7 @@ def generate_schedule():
 
 
 def subject_stats():
-    """Keskmine edenemine iga aine kohta päris ülesannete põhjal."""
+    """Arvutab iga aine ülesannete keskmise edenemise."""
     grouped = {}
     for task in tasks.values():
         grouped.setdefault(task["aine"], []).append(task.get("progress", 0))
@@ -142,7 +142,7 @@ def subject_stats():
 
 
 def week_load():
-    """Planeeritud tunnid iga jooksva nädala päeva kohta (E–P)."""
+    """Tagastab jooksva nädala planeeritud tunnid iga päeva kohta."""
     schedule, _ = generate_schedule()
     monday = date.today() - timedelta(days=date.today().weekday())
     days = [monday + timedelta(days=i) for i in range(7)]
@@ -150,11 +150,12 @@ def week_load():
 
 
 def format_time(seconds):
+    """Teisendab sekundid kujule MM:SS."""
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
 
 
 def hours_spent(task, percent):
-    """Mitu tundi ülesandest on selle edenemise juures tehtud."""
+    """Arvutab, mitu tundi ülesandest on selle edenemise juures tehtud."""
     return round(task["maht"] * percent / 100, 2)
 
 
@@ -173,44 +174,61 @@ def set_task_progress(code, percent):
     earned, given = hours_spent(task, percent), task.get("xp_given", 0)
 
     if earned > given:
-        progress["punktid"] = round(progress["punktid"] + earned - given, 2)
+        player_data["punktid"] = round(player_data["punktid"] + earned - given, 2)
         task["xp_given"] = earned
-        save_progress()
+        save_player_data()
 
     save_tasks()
     refresh_character()
     refresh_subjects()
+    refresh_week_chart()
+    refresh_schedule()
 
     if percent >= 100:
-        # Viivitus, et vidinat ei kustutataks selle enda sündmuse sees
+        # Viivitus, et elementi ei kustutataks selle enda sündmuse sees
         app.after(250, lambda: complete_task(code))
 
 
 def complete_task(code):
     """Eemaldab tehtud ülesande ja annab ülejäänud XP, et kokku saaks ülesande tundide arv."""
-    if code not in tasks:
+    if code not in tasks or tasks[code].get("progress", 0) < 100:
+        return
+    if not messagebox.askyesno("Ülesanne valmis",
+                               "Kas ülesanne on valmis? Valmis ülesanne eemaldatakse nimekirjast."):
         return
     task = tasks.pop(code)
     leftover = task["maht"] - task.get("xp_given", 0)
     if leftover > 0:
-        progress["punktid"] = round(progress["punktid"] + leftover, 2)
+        player_data["punktid"] = round(player_data["punktid"] + leftover, 2)
     save_tasks()
-    save_progress()
+    save_player_data()
     refresh_all()
 
 
+def delete_task(code):
+    """Kustutab ülesande pärast kasutaja kinnitust, lõpuboonust ei anta."""
+    if messagebox.askyesno("Kustuta ülesanne", "Kas oled kindel, et soovid selle ülesande kustutada?"):
+        tasks.pop(code)
+        save_tasks()
+        refresh_all()
+
+
 def add_task(subject, description, deadline, hours):
-    """Lisab ülesande, kui see mahub tähtajaks ära; muidu näitab veateate ja tagastab False."""
+    """Lisab ülesande, kui see ja varasemad ülesanded mahuvad tähtajaks ära.
+
+    Vastasel korral näitab veateate ja tagastab False.
+    """
+    old_warnings = generate_schedule()[1]  # hoiatused enne lisamist
     code = str(max([int(k) for k in tasks if str(k).isdigit()], default=0) + 1)
     tasks[code] = {"kood": code, "aine": subject, "kirjeldus": description,
                    "tahtaeg": deadline, "maht": hours, "progress": 0, "xp_given": 0}
 
-    warning = generate_schedule()[1].get(code)
-    if warning:   # ei mahu ära: eemaldame ülesande tagasi
+    new_warnings = [text for key, text in generate_schedule()[1].items() if old_warnings.get(key) != text]
+    if new_warnings:   # ei mahu ära: eemaldame ülesande tagasi
         tasks.pop(code)
-        messagebox.showerror(
-            "Ei mahu ära",
-            warning + "\n\nÜlesande lisamine ei õnnestu, küsi pikendust või suurenda õppimise limiiti.")
+        messagebox.showerror("Ei mahu ära",
+                             "\n".join(new_warnings) +
+                             "\n\nÜlesande lisamine ei õnnestu, küsi pikendust või suurenda õppimise limiiti.")
         return False
 
     save_tasks()
@@ -221,49 +239,53 @@ def save_limit():
     """Loeb kasutaja valitud päevase limiidi, salvestab selle faili ja koostab plaani uuesti."""
     global DAILY_LIMIT
     value = limit_entry.get().strip()
-    if not value.isdigit() or int(value) == 0:
-        messagebox.showerror("Viga", "Tunde päevas peab olema positiivne täisarv")
+    if not value.isdigit() or not 1 <= int(value) <= MAX_DAY_HOURS:
+        messagebox.showerror("Viga", f"Tunde päevas peab olema 1 kuni {MAX_DAY_HOURS}.")
         return
     DAILY_LIMIT = int(value)
-    progress["paevane_limiit"] = DAILY_LIMIT
-    save_progress()
+    player_data["paevane_limiit"] = DAILY_LIMIT
+    save_player_data()
     refresh_all()
     messagebox.showinfo("Salvestatud", f"Päevane limiit on nüüd {DAILY_LIMIT} h")
 
 
 # =====================================
-# ABIFUNKTSIOONID VIDINATE LOOMISEKS
+# ABIFUNKTSIOONID ELEMENTIDE LOOMISEKS
 # =====================================
 
 def col(name):
-    """Värvi nimi paletist (või otse värvikood / 'transparent')."""
+    """Tagastab värvikoodi, kui selle nimi on paletis olemas või antud väärtuse muutmata."""
     return COLORS.get(name, name)
 
 
 def label(parent, text="", size=13, bold=False, color="text", **kw):
+    """Loob teksti sildi."""
     return ctk.CTkLabel(parent, text=text, font=(FONT, size, "bold" if bold else "normal"),
                         text_color=col(color), **kw)
 
 
 def button(parent, text, command, width=140, height=40, size=14,
            fg="orange", hover="orange_dark", color="white", **kw):
+    """Loob nupu."""
     return ctk.CTkButton(parent, text=text, command=command, width=width, height=height,
                          corner_radius=height // 2, font=(FONT, size, "bold"),
                          fg_color=col(fg), hover_color=col(hover), text_color=col(color), **kw)
 
 
 def box(parent, **kw):
-    """Läbipaistev raam."""
+    """Loob läbipaistva raami elementide grupeerimiseks."""
     return ctk.CTkFrame(parent, fg_color="transparent", **kw)
 
 
 def clear(frame):
+    """Eemaldab raamist kõik elemendid."""
     for widget in frame.winfo_children():
         widget.destroy()
 
 
-def create_card(parent, title=None, color=None):
-    card = ctk.CTkFrame(parent, fg_color=col(color or "white"), corner_radius=22,
+def create_card(parent, title=None):
+    """Loob kaardi."""
+    card = ctk.CTkFrame(parent, fg_color=COLORS["white"], corner_radius=22,
                         border_width=1, border_color=COLORS["border"])
     if title:
         label(card, title, 17, True).pack(anchor="w", padx=20, pady=(16, 8))
@@ -271,12 +293,14 @@ def create_card(parent, title=None, color=None):
 
 
 def progress_bar(parent, value, **kw):
+    """Loob edenemisriba ja seab paika selle väärtuse nullist üheni."""
     bar = ctk.CTkProgressBar(parent, progress_color=COLORS["orange"], fg_color=COLORS["soft_orange"], **kw)
     bar.set(value)
     return bar
 
 
 def task_slider(parent, percent, command, **kw):
+    """Loob ülesande edenemise liuguri."""
     slider = ctk.CTkSlider(parent, from_=0, to=100, number_of_steps=20,
                            progress_color=COLORS["orange"], button_color=COLORS["orange"],
                            button_hover_color=COLORS["orange_dark"], fg_color=COLORS["soft_orange"],
@@ -286,7 +310,7 @@ def task_slider(parent, percent, command, **kw):
 
 
 def on_slide(code, value, percent_label, text):
-    """Liuguri liigutamine: uuendab sildi ja salvestab edenemise."""
+    """Uuendab liuguri liigutamisel protsendi silti ja salvestab edenemise."""
     percent_label.configure(text=text.format(int(value)))
     set_task_progress(code, value)
 
@@ -303,17 +327,20 @@ app.configure(fg_color=COLORS["background"])
 
 
 def set_zoomed():
+    """Maksimeerib akna Windowsis."""
     try:
-        app.state("zoomed")   # Windows: täisekraan
+        app.state("zoomed")
     except Exception:
         pass
 
 
 def toggle_fullscreen(event=None):
+    """Lülitab täisekraani sisse või välja."""
     app.attributes("-fullscreen", not app.attributes("-fullscreen"))
 
 
 def exit_fullscreen(event=None):
+    """Väljub täisekraanist."""
     app.attributes("-fullscreen", False)
     set_zoomed()
 
@@ -360,6 +387,7 @@ pages = {PAGE_DASH: dashboard, PAGE_TASKS: tasks_page, PAGE_PLAN: plan_page}
 
 
 def open_page(name):
+    """Näitab aktiivset lehte ja tõstab esile aktiivse menüünupu."""
     for page in pages.values():
         page.grid_remove()
     pages[name].grid(row=0, column=0, sticky="nsew")
@@ -391,14 +419,14 @@ PAD = 8
 hero_card = ctk.CTkFrame(dashboard, fg_color=COLORS["soft_orange"], corner_radius=22)
 hero_card.grid(row=0, column=0, columnspan=2, padx=PAD, pady=PAD, sticky="nsew")
 hour = datetime.now().hour
-greeting = "Tere hommikust" if hour < 12 else "Tere päevast" if hour < 18 else "Tere õhtust"
+greeting = "Tere hommikust" if hour < 12 else "Tere päevast" if hour < 18 else "Tere"
 label(hero_card, f"{greeting}!", 32, True).pack(anchor="w", padx=26, pady=(24, 2))
 hero_info = label(hero_card, "", 15, color="secondary")
 hero_info.pack(anchor="w", padx=26)
-button(hero_card, "Alusta fookust  ▶", lambda: toggle_timer(), width=170).pack(anchor="w", padx=26, pady=(16, 24))
+button(hero_card, "Alusta fookust  ▶", lambda: start_focus(), width=170).pack(anchor="w", padx=26, pady=(16, 24))
 
 # ---------- Ülesanded ----------
-tasks_card = create_card(dashboard, "Tänased ülesanded")
+tasks_card = create_card(dashboard, "Kõik ülesanded")
 tasks_card.grid(row=1, column=0, padx=PAD, pady=PAD, sticky="nsew")
 tasks_label = label(tasks_card, "", color="secondary")
 tasks_label.pack(anchor="w", padx=20, pady=(0, 4))
@@ -460,7 +488,7 @@ try:
     character_image = ctk.CTkImage(light_image=original_image, dark_image=original_image, size=(120, 240))
     ctk.CTkLabel(character_card, text="", image=character_image).pack(pady=(0, 6))
 except Exception as error:
-    print("Character image error:", error)
+    print("Tegelase pildi viga:", error)
     label(character_card, "Tegelase pilti ei leitud", color="secondary").pack(pady=20)
 
 level_label = label(character_card, "", 22, True)
@@ -489,12 +517,11 @@ task_page_list.pack(fill="both", expand=True, padx=15, pady=(0, 12))
 # MINU PLAAN (leht)
 # =====================================
 
-plan_page.grid_columnconfigure(0, weight=1)
 label(plan_page, "Minu õppeplaan", 30, True).pack(anchor="w", padx=8, pady=(8, 4))
 
 limit_row = box(plan_page)
 limit_row.pack(anchor="w", padx=8, pady=(6, 0))
-label(limit_row, "Õpin päevas ühe ülesande kohta (h):", 14).pack(side="left", padx=(0, 8))
+label(limit_row, "Õpin päevas kokku (h):", 14).pack(side="left", padx=(0, 8))
 limit_entry = ctk.CTkEntry(limit_row, width=60, border_color=COLORS["border"],
                            fg_color=COLORS["white"], text_color=COLORS["text"])
 limit_entry.insert(0, str(DAILY_LIMIT))
@@ -511,12 +538,13 @@ schedule_content.pack(fill="both", expand=True, padx=8, pady=8)
 # =====================================
 
 def refresh_hero():
+    """Uuendab aktiivsete ülesannete arvu ja lähimat tähtaega."""
     if tasks:
         nearest = min(t["tahtaeg"] for t in tasks.values())
         word = "aktiivne ülesanne" if len(tasks) == 1 else "aktiivset ülesannet"
         hero_info.configure(text=f"Sul on {len(tasks)} {word}. Lähim tähtaeg: {nearest.strftime('%d.%m')}")
     else:
-        hero_info.configure(text="Aktiivseid ülesandeid pole — nauti päeva!")
+        hero_info.configure(text="Aktiivseid ülesandeid pole — naudi vaba päeva!")
 
 
 def refresh_tasks():
@@ -546,15 +574,8 @@ def refresh_tasks():
                     height=16).pack(side="left", fill="x", expand=True)
 
 
-def delete_task(code):
-    if messagebox.askyesno("Kustuta ülesanne", "Kas oled kindel, et soovid selle ülesande kustutada?"):
-        tasks.pop(code)
-        save_tasks()
-        refresh_all()
-
-
 def refresh_task_page():
-    """Ülesannete lehe suured kaardid koos edenemise liuguri ja kustutamisnupuga."""
+    """Joonistab ülesannete lehele kaardid koos edenemise liuguri ja kustutamisnupuga."""
     clear(task_page_list)
 
     if not tasks:
@@ -580,6 +601,7 @@ def refresh_task_page():
 
 
 def refresh_subjects():
+    """Näitab kuni viie aine edenemist."""
     clear(subjects_body)
     stats = subject_stats()
 
@@ -597,6 +619,7 @@ def refresh_subjects():
 
 
 def refresh_week_chart():
+    """Joonistab jooksva nädala planeeritud tundide tulpdiagrammi."""
     clear(week_chart)
     load = week_load()
     bar_height = 110
@@ -625,6 +648,7 @@ calendar_state = {"year": date.today().year, "month": date.today().month}
 
 
 def shift_month(delta):
+    """Liigub kalendris kuu võrra edasi või tagasi."""
     month = calendar_state["month"] + delta
     year = calendar_state["year"]
     if month < 1:
@@ -636,6 +660,7 @@ def shift_month(delta):
 
 
 def refresh_calendar():
+    """Joonistab valitud kuu kalendri tänase päeva ja tähtaegadega."""
     clear(calendar_grid)
     year, month = calendar_state["year"], calendar_state["month"]
     month_label.configure(text=f"{EST_MONTHS[month - 1]} {year}")
@@ -661,7 +686,7 @@ def refresh_calendar():
 
 def refresh_character():
     """Uuendab taset, XP-d ja edenemisriba (tase tõuseb iga 10 punkti järel)."""
-    points = progress["punktid"]
+    points = player_data["punktid"]
     level, current_xp = int(points // 10) + 1, points % 10
     level_label.configure(text=f"Tase {level}")
     xp_label.configure(text=f"{round(current_xp, 1):g} / 10 XP")
@@ -690,6 +715,7 @@ def refresh_schedule():
 
 
 def refresh_all():
+    """Värskendab kõiki liidese osasid."""
     for refresh in (refresh_hero, refresh_tasks, refresh_task_page, refresh_subjects,
                     refresh_week_chart, refresh_calendar, refresh_schedule, refresh_character):
         refresh()
@@ -703,11 +729,13 @@ pomodoro = {"remaining": FOCUS_SECONDS, "running": False, "mode": MODE_FOCUS, "j
 
 
 def update_timer_display():
+    """Näitab taimeri järelejäänud aega ja olekut."""
     timer_label.configure(text=format_time(pomodoro["remaining"]))
     timer_mode_label.configure(text=pomodoro["mode"])
 
 
 def stop_timer():
+    """Peatab taimeri."""
     pomodoro["running"] = False
     if pomodoro["job"] is not None:
         app.after_cancel(pomodoro["job"])
@@ -716,6 +744,7 @@ def stop_timer():
 
 
 def tick():
+    """Vähendab aega sekundi võrra ja vahetab aja lõppedes fookuse ja pausi."""
     if not pomodoro["running"]:
         return
     pomodoro["remaining"] -= 1
@@ -729,6 +758,7 @@ def tick():
 
 
 def toggle_timer():
+    """Käivitab taimeri või peatab selle, kui see juba käib."""
     if pomodoro["running"]:
         stop_timer()
     else:
@@ -737,7 +767,14 @@ def toggle_timer():
         pomodoro["job"] = app.after(1000, tick)
 
 
+def start_focus():
+    """Töölaua nupp: käivitab taimeri, kui see veel ei käi."""
+    if not pomodoro["running"]:
+        toggle_timer()
+
+
 def reset_timer():
+    """Peatab taimeri ja seab algseisu."""
     stop_timer()
     pomodoro.update(mode=MODE_FOCUS, remaining=FOCUS_SECONDS)
     update_timer_display()
@@ -748,6 +785,7 @@ def reset_timer():
 # =====================================
 
 def add_task_window():
+    """Avab akna uue ülesande lisamiseks."""
     window = ctk.CTkToplevel(app)
     window.title("Lisa uus ülesanne")
     window.geometry("450x560")
@@ -758,6 +796,7 @@ def add_task_window():
     label(window, "Loo uus ülesanne", 25, True).pack(pady=20)
 
     def add_field(label_text, placeholder):
+        """Lisab aknasse sildi ja sisestusvälja ning tagastab välja."""
         label(window, label_text).pack(anchor="w", padx=35)
         entry = ctk.CTkEntry(window, width=370, placeholder_text=placeholder, border_color=COLORS["border"],
                              fg_color=COLORS["white"], text_color=COLORS["text"])
@@ -770,6 +809,7 @@ def add_task_window():
     hours_entry = add_field("Hinnanguline maht (tundides)", "3")
 
     def save_new_task():
+        """Kontrollib sisestatud andmeid ja lisab ülesande."""
         subject, description = subject_entry.get().strip(), description_entry.get().strip()
         try:
             deadline = datetime.strptime(deadline_entry.get().strip(), "%d-%m-%Y").date()
@@ -799,3 +839,4 @@ def add_task_window():
 refresh_all()
 open_page(PAGE_DASH)
 app.mainloop()
+
